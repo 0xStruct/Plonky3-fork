@@ -1,7 +1,6 @@
 use p3_air::{Air, DebugConstraintBuilder};
 use p3_field::{ExtensionField, Field};
 use p3_lookup::{Lookup, LookupProtocol};
-use p3_lookup::logup::LogUpGadget;
 use p3_matrix::Matrix;
 use p3_matrix::dense::{RowMajorMatrix, RowMajorMatrixView};
 use p3_matrix::stack::VerticalPair;
@@ -33,7 +32,6 @@ type LookupConstraintsInputs<'a, F, LG> = (&'a [Lookup<F>], &'a LG);
 /// - `lookup_constraints_inputs`: Inputs necessary to check lookup constraints:
 ///     - the symbolic representation of the [`Lookup`] values,
 ///     - the [`LookupProtocol`] implementation.
-#[instrument(name = "check constraints", skip_all)]
 #[allow(unused)] // Do not remove, or this will trigger warnings in release mode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_constraints<'b, F, EF, A, LG>(
@@ -51,100 +49,25 @@ pub(crate) fn check_constraints<'b, F, EF, A, LG>(
     A: for<'a> Air<DebugConstraintBuilder<'a, F, EF>>,
     LG: LookupProtocol,
 {
-    let height = main.height();
-    if let Some(prep) = preprocessed.as_ref() {
-        assert_eq!(
-            prep.height(),
-            height,
-            "debug constraint check requires preprocessed trace height ({}) to match main trace height ({})",
-            prep.height(),
-            height
-        );
-    }
-    assert_eq!(
-        permutation.height(),
-        height,
-        "debug constraint check requires permutation trace height ({}) to match main trace height ({})",
-        permutation.height(),
-        height
-    );
-
     let (lookups, lookup_gadget) = lookup_constraints_inputs;
-
-    for row_index in 0..height {
-        let row_index_next = (row_index + 1) % height;
-
-        // Safety:
-        // - row_index < height so we can use unchecked indexing.
-        // - row_index_next < height so we can use unchecked indexing.
-        let (local, next, prep_local, prep_next, perm_local, perm_next) = unsafe {
-            (
-                main.row_slice_unchecked(row_index),
-                main.row_slice_unchecked(row_index_next),
-                preprocessed
-                    .as_ref()
-                    .map(|p| p.row_slice_unchecked(row_index)),
-                preprocessed
-                    .as_ref()
-                    .map(|p| p.row_slice_unchecked(row_index_next)),
-                permutation.row_slice_unchecked(row_index),
-                permutation.row_slice_unchecked(row_index_next),
-            )
-        };
-        let main = VerticalPair::new(
-            RowMajorMatrixView::new_row(&*local),
-            RowMajorMatrixView::new_row(&*next),
-        );
-
-        let preprocessed = match (prep_local.as_ref(), prep_next.as_ref()) {
-            (Some(l), Some(n)) => VerticalPair::new(
-                RowMajorMatrixView::new_row(&**l),
-                RowMajorMatrixView::new_row(&**n),
-            ),
-            _ => VerticalPair::new(
-                RowMajorMatrixView::new(&[], 0),
-                RowMajorMatrixView::new(&[], 0),
-            ),
-        };
-
-        let permutation = VerticalPair::new(
-            RowMajorMatrixView::new_row(&*perm_local),
-            RowMajorMatrixView::new_row(&*perm_next),
-        );
-
-        let periodic_row = air.periodic_values(row_index);
-        let mut builder = DebugConstraintBuilder::new_with_permutation(
-            row_index,
-            main,
-            preprocessed,
-            public_values,
-            F::from_bool(row_index == 0),
-            F::from_bool(row_index == height - 1),
-            F::from_bool(row_index != height - 1),
-            permutation,
-            permutation_challenges,
-            permutation_values,
-            &periodic_row,
-        );
-
-        lookup_gadget.eval_air_and_lookups(air, &mut builder, lookups);
-
-        // Stop at the first failing row and report all violations at once.
-        if builder.has_failures() {
-            let rendered = builder.formatted_failures();
-            panic!(
-                "constraints not satisfied on row {row_index}: \
-                 failed constraints = {rendered}"
-            );
-        }
-    }
+    check_constraints_inner(
+        air,
+        main,
+        preprocessed,
+        permutation,
+        permutation_challenges,
+        permutation_values,
+        public_values,
+        lookups,
+        lookup_gadget,
+        BlindedRole::Standard,
+    );
 }
 
 /// Same as [`check_constraints`], but supports blinded multi-table lookup roles.
-#[instrument(name = "check constraints", skip_all)]
 #[allow(unused)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn check_constraints_blinded<F, EF, A>(
+pub(crate) fn check_constraints_blinded<F, EF, A, LG>(
     air: &A,
     main: &RowMajorMatrix<F>,
     preprocessed: &Option<RowMajorMatrix<F>>,
@@ -153,12 +76,47 @@ pub(crate) fn check_constraints_blinded<F, EF, A>(
     permutation_values: &[EF],
     public_values: &[F],
     lookups: &[Lookup<F>],
-    lookup_gadget: &LogUpGadget,
+    lookup_gadget: &LG,
     role: BlindedRole<EF>,
 ) where
     F: Field,
     EF: ExtensionField<F>,
     A: for<'a> Air<DebugConstraintBuilder<'a, F, EF>>,
+    LG: LookupProtocol,
+{
+    check_constraints_inner(
+        air,
+        main,
+        preprocessed,
+        permutation,
+        permutation_challenges,
+        permutation_values,
+        public_values,
+        lookups,
+        lookup_gadget,
+        role,
+    );
+}
+
+#[instrument(name = "check constraints", skip_all)]
+#[allow(unused)] // Do not remove, or this will trigger warnings in release mode.
+#[allow(clippy::too_many_arguments)]
+fn check_constraints_inner<F, EF, A, LG>(
+    air: &A,
+    main: &RowMajorMatrix<F>,
+    preprocessed: &Option<RowMajorMatrix<F>>,
+    permutation: &RowMajorMatrix<EF>,
+    permutation_challenges: &[EF],
+    permutation_values: &[EF],
+    public_values: &[F],
+    lookups: &[Lookup<F>],
+    lookup_gadget: &LG,
+    role: BlindedRole<EF>,
+) where
+    F: Field,
+    EF: ExtensionField<F>,
+    A: for<'a> Air<DebugConstraintBuilder<'a, F, EF>>,
+    LG: LookupProtocol,
 {
     let height = main.height();
     if let Some(prep) = preprocessed.as_ref() {

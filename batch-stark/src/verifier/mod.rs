@@ -347,6 +347,17 @@ where
     ))
 }
 
+/// Verify a [`BatchProof`] produced by [`crate::prove_batch`].
+///
+/// # Multi-Table ZK Lookup-Terminal Blinding
+///
+/// When `config.is_zk() == 1` and `k >= 2` AIRs declare lookups, the verifier checks blinded
+/// lookup terminals with no wire-format change: non-anchor lookup AIRs omit the row-0 accumulator
+/// zero constraint (`is_first_row * acc = 0`), while the canonical anchor lookup AIR (tallest
+/// extended degree, ties broken by smallest index) checks `is_first_row * (Σ_{j in L} acc_j) = 0`
+/// using the already-opened `permutation_local[0]` values (requiring all lookup trace domains to
+/// share `first_point()`). For `is_zk() == 0` or `k < 2`, standard per-AIR row-0 constraints
+/// apply unchanged.
 #[instrument(skip_all)]
 pub fn verify_batch<SC, A>(
     config: &SC,
@@ -870,7 +881,11 @@ where
         };
 
         verifier_data
-            .verify_constraints_with_lookups_blinded::<A, PcsError<SC>>(air, &lookup_gadget, role)
+            .verify_constraints_with_lookups_blinded::<A, _, PcsError<SC>>(
+                air,
+                &lookup_gadget,
+                role,
+            )
             .map_err(|e| match e {
                 VerificationError::OodEvaluationMismatch { .. } => {
                     VerificationError::OodEvaluationMismatch { index: Some(i) }

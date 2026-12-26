@@ -51,7 +51,6 @@ use p3_air::{Air, ExtensionBuilder, PermutationAirBuilder, WindowAccess};
 use p3_field::{ExtensionField, Field, PrimeCharacteristicRing};
 #[cfg(any(feature = "os-rng", test))]
 use p3_field::PrimeField64;
-use p3_lookup::logup::LogUpGadget;
 use p3_lookup::{Lookup, LookupError, LookupProtocol, LookupTerminal};
 use p3_matrix::dense::RowMajorMatrix;
 
@@ -67,28 +66,21 @@ pub(crate) enum BlindedRole<E> {
     Anchor { other_acc_sum: E },
 }
 
-/// Prover-side role tag for blinded lookup quotient evaluation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProverBlindMode {
-    NonAnchor,
-    Anchor,
-}
-
 /// Symbolic/layout-compatible `LookupProtocol` adapter for non-anchor blinded lookup AIRs.
 ///
-/// Identical to [`LogUpGadget`] except [`LookupProtocol::eval_accumulator`] omits the
-/// `when_first_row().assert_zero_ext(acc_local)` constraint so `get_constraint_layout`
+/// Identical to the wrapped [`LookupProtocol`] except [`LookupProtocol::eval_accumulator`] omits
+/// the `when_first_row().assert_zero_ext(acc_local)` constraint so `get_constraint_layout`
 /// computes the exact constraint count and `alpha` power decomposition matching the verifier.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct BlindedNonAnchorGadget;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlindedNonAnchorGadget<'a, LG>(pub(crate) &'a LG);
 
-impl LookupProtocol for BlindedNonAnchorGadget {
+impl<LG: LookupProtocol> LookupProtocol for BlindedNonAnchorGadget<'_, LG> {
     fn num_challenges(&self) -> usize {
-        LogUpGadget::new().num_challenges()
+        self.0.num_challenges()
     }
 
     fn eval_fraction<AB: PermutationAirBuilder>(&self, builder: &mut AB, lookup: &Lookup<AB::F>) {
-        LogUpGadget::new().eval_fraction(builder, lookup);
+        self.0.eval_fraction(builder, lookup);
     }
 
     fn eval_accumulator<AB: PermutationAirBuilder>(
@@ -108,35 +100,30 @@ impl LookupProtocol for BlindedNonAnchorGadget {
         lookups: &[Lookup<F>],
         challenges: &[EF],
     ) -> (RowMajorMatrix<EF>, Option<LookupTerminal<EF>>) {
-        LogUpGadget::new().generate_permutation(
-            main,
-            preprocessed,
-            public_values,
-            lookups,
-            challenges,
-        )
+        self.0
+            .generate_permutation(main, preprocessed, public_values, lookups, challenges)
     }
 
     fn verify_terminal_sum<EF: Field>(
         &self,
         terminals: &[Option<LookupTerminal<EF>>],
     ) -> Result<(), LookupError> {
-        LogUpGadget::new().verify_terminal_sum(terminals)
+        self.0.verify_terminal_sum(terminals)
     }
 
     fn constraint_degree<F: Field>(&self, lookup: &Lookup<F>) -> usize {
-        LogUpGadget::new().constraint_degree(lookup)
+        self.0.constraint_degree(lookup)
     }
 }
 
 /// Evaluate AIR and lookup constraints under the specified [`BlindedRole`].
 ///
-/// - [`BlindedRole::Standard`] delegates directly to [`LogUpGadget::eval_air_and_lookups`].
+/// - [`BlindedRole::Standard`] delegates directly to [`LookupProtocol::eval_air_and_lookups`].
 /// - [`BlindedRole::NonAnchor`] omits the row-0 accumulator anchor constraint.
 /// - [`BlindedRole::Anchor`] replaces the row-0 accumulator anchor constraint with
 ///   `when_first_row().assert_zero_ext(acc_local + other_acc_sum)`.
-pub(crate) fn eval_air_and_lookups_blinded<AB, A>(
-    lookup_gadget: &LogUpGadget,
+pub(crate) fn eval_air_and_lookups_blinded<AB, A, LG>(
+    lookup_gadget: &LG,
     air: &A,
     builder: &mut AB,
     lookups: &[Lookup<AB::F>],
@@ -144,6 +131,7 @@ pub(crate) fn eval_air_and_lookups_blinded<AB, A>(
 ) where
     AB: PermutationAirBuilder,
     A: Air<AB>,
+    LG: LookupProtocol,
 {
     let anchor_other_acc_sum = match role {
         BlindedRole::Standard => {
@@ -166,8 +154,8 @@ pub(crate) fn eval_air_and_lookups_blinded<AB, A>(
     }
 }
 
-fn eval_all_blinded<AB: PermutationAirBuilder>(
-    lookup_gadget: &LogUpGadget,
+fn eval_all_blinded<AB: PermutationAirBuilder, LG: LookupProtocol>(
+    lookup_gadget: &LG,
     builder: &mut AB,
     lookups: &[Lookup<AB::F>],
     anchor_other_acc_sum: Option<AB::ExprEF>,
