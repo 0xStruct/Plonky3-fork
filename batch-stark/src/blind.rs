@@ -45,11 +45,12 @@
 //! who chooses `Σ m_j = -Δ` to pass `Σ T'_j = 0` necessarily has `Σ S̃_j(x_0) = -Δ ≠ 0`,
 //! which fails the anchor instance's row-0 quotient divisibility check.
 
-use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use p3_air::{Air, ExtensionBuilder, PermutationAirBuilder, WindowAccess};
-use p3_field::{ExtensionField, Field, PrimeCharacteristicRing, PrimeField64};
+use p3_field::{ExtensionField, Field, PrimeCharacteristicRing};
+#[cfg(any(feature = "os-rng", test))]
+use p3_field::PrimeField64;
 use p3_lookup::logup::LogUpGadget;
 use p3_lookup::{Lookup, LookupError, LookupProtocol, LookupTerminal};
 use p3_matrix::dense::RowMajorMatrix;
@@ -144,34 +145,24 @@ pub(crate) fn eval_air_and_lookups_blinded<AB, A>(
     AB: PermutationAirBuilder,
     A: Air<AB>,
 {
-    match role {
+    let anchor_other_acc_sum = match role {
         BlindedRole::Standard => {
             lookup_gadget.eval_air_and_lookups(air, builder, lookups);
+            return;
         }
-        BlindedRole::NonAnchor => {
-            air.eval(builder);
-            if !lookups.is_empty() {
-                eval_all_blinded(lookup_gadget, builder, lookups, None);
-            } else {
-                assert_eq!(
-                    0,
-                    builder.permutation_values().len(),
-                    "permutation values count mismatch"
-                );
-            }
-        }
-        BlindedRole::Anchor { other_acc_sum } => {
-            air.eval(builder);
-            if !lookups.is_empty() {
-                eval_all_blinded(lookup_gadget, builder, lookups, Some(other_acc_sum));
-            } else {
-                assert_eq!(
-                    0,
-                    builder.permutation_values().len(),
-                    "permutation values count mismatch"
-                );
-            }
-        }
+        BlindedRole::NonAnchor => None,
+        BlindedRole::Anchor { other_acc_sum } => Some(other_acc_sum),
+    };
+
+    air.eval(builder);
+    if !lookups.is_empty() {
+        eval_all_blinded(lookup_gadget, builder, lookups, anchor_other_acc_sum);
+    } else {
+        assert_eq!(
+            0,
+            builder.permutation_values().len(),
+            "permutation values count mismatch"
+        );
     }
 }
 
@@ -254,7 +245,10 @@ pub(crate) fn select_anchor_instance(
 }
 
 /// Sample one uniform base-field element using exact rejection sampling (zero modulo bias).
-pub(crate) fn sample_uniform_field<F: PrimeField64>(mut next_u64: impl FnMut() -> u64) -> F {
+#[cfg(any(feature = "os-rng", test))]
+pub(crate) fn try_sample_uniform_field<F: PrimeField64, E>(
+    next_u64: &mut impl FnMut() -> Result<u64, E>,
+) -> Result<F, E> {
     let order = F::ORDER_U64;
     let bits = 64 - (order - 1).leading_zeros();
     let mask = if bits == 64 {
@@ -263,51 +257,71 @@ pub(crate) fn sample_uniform_field<F: PrimeField64>(mut next_u64: impl FnMut() -
         (1u64 << bits) - 1
     };
     loop {
-        let candidate = next_u64() & mask;
+        let candidate = next_u64()? & mask;
         if candidate < order {
-            return F::from_u64(candidate);
+            return Ok(F::from_u64(candidate));
         }
     }
 }
 
 /// Sample one uniform extension-field element from `next_u64` with zero modulo bias.
-pub(crate) fn sample_uniform_challenge<F: PrimeField64, EF: ExtensionField<F>>(
-    next_u64: &mut impl FnMut() -> u64,
-) -> EF {
-    EF::from_basis_coefficients_fn(|_| sample_uniform_field::<F>(&mut *next_u64))
+#[cfg(any(feature = "os-rng", test))]
+pub(crate) fn try_sample_uniform_challenge<F: PrimeField64, EF: ExtensionField<F>, E>(
+    next_u64: &mut impl FnMut() -> Result<u64, E>,
+) -> Result<EF, E> {
+    let mut coeffs = alloc::vec::Vec::with_capacity(EF::DIMENSION);
+    for _ in 0..EF::DIMENSION {
+        coeffs.push(try_sample_uniform_field::<F, E>(next_u64)?);
+    }
+    Ok(EF::from_basis_coefficients_slice(&coeffs)
+        .expect("basis coefficient count matches EF::DIMENSION"))
 }
 
 /// Sample `count >= 2` random extension-field masks whose sum is `EF::ZERO`.
-pub(crate) fn sample_zero_sum_masks_with<F: PrimeField64, EF: ExtensionField<F>>(
+#[cfg(any(feature = "os-rng", test))]
+pub(crate) fn try_sample_zero_sum_masks_with<F: PrimeField64, EF: ExtensionField<F>, E>(
     count: usize,
-    mut next_u64: impl FnMut() -> u64,
-) -> Vec<EF> {
+    mut next_u64: impl FnMut() -> Result<u64, E>,
+) -> Result<alloc::vec::Vec<EF>, E> {
     assert!(count >= 2, "zero-sum blinding requires at least 2 tables");
-    let mut masks = Vec::with_capacity(count);
+    let mut masks = alloc::vec::Vec::with_capacity(count);
     let mut sum = EF::ZERO;
     for _ in 0..count - 1 {
-        let m = sample_uniform_challenge::<F, EF>(&mut next_u64);
+        let m = try_sample_uniform_challenge::<F, EF, E>(&mut next_u64)?;
         sum += m;
         masks.push(m);
     }
     masks.push(-sum);
     debug_assert!(masks.iter().copied().sum::<EF>().is_zero());
-    masks
+    Ok(masks)
 }
 
 /// Sample `count >= 2` zero-sum random extension-field masks from OS entropy (`getrandom`).
+///
+/// Buffers 64 bytes per OS call on the stack so multiple `u64` draws share a single syscall.
+#[cfg(feature = "os-rng")]
 pub(crate) fn sample_zero_sum_masks_os<F: PrimeField64, EF: ExtensionField<F>>(
     count: usize,
-) -> Vec<EF> {
-    sample_zero_sum_masks_with::<F, EF>(count, || {
-        let mut buf = [0u8; 8];
-        getrandom::fill(&mut buf).expect("OS CSPRNG unavailable for ZK lookup terminal blinding");
-        u64::from_le_bytes(buf)
+) -> Result<alloc::vec::Vec<EF>, getrandom::Error> {
+    let mut buf = [0u8; 64];
+    let mut pos = buf.len();
+    try_sample_zero_sum_masks_with::<F, EF, getrandom::Error>(count, || {
+        if pos == buf.len() {
+            getrandom::fill(&mut buf)?;
+            pos = 0;
+        }
+        let chunk: [u8; 8] = buf[pos..pos + 8]
+            .try_into()
+            .expect("64-byte buffer is a multiple of 8 bytes");
+        pos += 8;
+        Ok(u64::from_le_bytes(chunk))
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use core::convert::Infallible;
+
     use p3_baby_bear::BabyBear;
     use p3_field::extension::BinomialExtensionField;
     use p3_field::{BasedVectorSpace, PrimeCharacteristicRing};
@@ -319,11 +333,12 @@ mod tests {
     type F = BabyBear;
     type EF = BinomialExtensionField<F, 4>;
 
+    #[cfg(feature = "os-rng")]
     #[test]
     fn zero_sum_masks_sum_to_zero_and_vary() {
         for count in [2, 3, 5] {
-            let masks_a = sample_zero_sum_masks_os::<F, EF>(count);
-            let masks_b = sample_zero_sum_masks_os::<F, EF>(count);
+            let masks_a = sample_zero_sum_masks_os::<F, EF>(count).unwrap();
+            let masks_b = sample_zero_sum_masks_os::<F, EF>(count).unwrap();
             assert_eq!(masks_a.len(), count);
             assert_eq!(masks_b.len(), count);
             assert_eq!(masks_a.iter().copied().sum::<EF>(), EF::ZERO);
@@ -336,11 +351,25 @@ mod tests {
     fn zero_sum_masks_deterministic_helper_is_unbiased_and_reproducible() {
         let mut rng1 = SmallRng::seed_from_u64(42);
         let mut rng2 = SmallRng::seed_from_u64(42);
-        let m1 = sample_zero_sum_masks_with::<F, EF>(4, || rng1.random::<u64>());
-        let m2 = sample_zero_sum_masks_with::<F, EF>(4, || rng2.random::<u64>());
+        let m1 =
+            try_sample_zero_sum_masks_with::<F, EF, Infallible>(4, || Ok(rng1.random::<u64>()))
+                .unwrap();
+        let m2 =
+            try_sample_zero_sum_masks_with::<F, EF, Infallible>(4, || Ok(rng2.random::<u64>()))
+                .unwrap();
         assert_eq!(m1, m2);
         assert_eq!(m1.iter().copied().sum::<EF>(), EF::ZERO);
-        assert!(m1.iter().all(|m| !BasedVectorSpace::<F>::as_basis_coefficients_slice(m).is_empty()));
+        assert!(
+            m1.iter()
+                .all(|m| !BasedVectorSpace::<F>::as_basis_coefficients_slice(m).is_empty())
+        );
+    }
+
+    #[test]
+    fn zero_sum_masks_propagates_rng_error() {
+        let err = try_sample_zero_sum_masks_with::<F, EF, &'static str>(2, || Err("rng offline"))
+            .unwrap_err();
+        assert_eq!(err, "rng offline");
     }
 
     #[test]

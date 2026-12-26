@@ -29,9 +29,11 @@ use p3_util::{DisjointMutPtr, log2_strict_usize};
 use tracing::{debug_span, info_span, instrument};
 
 use crate::ProvingError;
+#[cfg(feature = "os-rng")]
+use crate::blind::sample_zero_sum_masks_os;
 use crate::blind::{
     BlindedNonAnchorGadget, BlindedRole, ProverBlindMode, eval_air_and_lookups_blinded,
-    sample_zero_sum_masks_os, select_anchor_instance,
+    select_anchor_instance,
 };
 use crate::common::ProverData;
 use crate::config::{
@@ -137,25 +139,31 @@ where
     <SC::Pcs as p3_commit::Pcs<SC::Challenge, SC::Challenger>>::ProverData: Sync,
     <SC::Pcs as p3_commit::Pcs<SC::Challenge, SC::Challenger>>::Commitment: Sync,
 {
-    prove_batch_inner(config, instances, prover_data, None)
+    prove_batch_inner(
+        config,
+        instances,
+        prover_data,
+        #[cfg(test)]
+        None,
+    )
 }
 
-/// Internal entry point supporting explicit blinding-mask injection in tests
-/// (both deterministic reproducibility and adversarial non-zero-sum soundness tests).
-pub(crate) fn prove_batch_inner<
+/// Internal proving pipeline; under `#[cfg(test)]`, accepts explicit blinding masks
+/// for deterministic and adversarial soundness tests.
+fn prove_batch_inner<
     SC,
     #[cfg(debug_assertions)] A: for<'a> Air<DebugConstraintBuilder<'a, Val<SC>, SC::Challenge>>
         + Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
         + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
         + Clone,
-    #[cfg(not(debug_assertions))] A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+    #[cfg(not(debug_assertions))] A: for<'a> Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
         + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
         + Clone,
 >(
     config: &SC,
     instances: &[StarkInstance<'_, SC, A>],
     prover_data: &ProverData<SC>,
-    explicit_masks: Option<(&[SC::Challenge], bool)>,
+    #[cfg(test)] explicit_masks: Option<(&[SC::Challenge], bool)>,
 ) -> Result<BatchProof<SC>, ProvingError<PcsProverError<SC>>>
 where
     SC: SGC,
@@ -169,7 +177,16 @@ where
     <SC::Pcs as p3_commit::Pcs<SC::Challenge, SC::Challenger>>::Commitment: Sync,
 {
     #[cfg(debug_assertions)]
-    let skip_debug_checks = explicit_masks.is_some_and(|(_, skip)| skip);
+    let skip_debug_checks = {
+        #[cfg(test)]
+        {
+            explicit_masks.is_some_and(|(_, skip)| skip)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    };
     // Public inputs reach this proof only through AIR constraints.
     // A cell listed for backend binding would go completely unbound.
     assert!(
@@ -264,6 +281,49 @@ where
     let n_instances = airs.len();
     let widths: Vec<usize> = airs.iter().map(|a| A::width(a)).collect();
 
+    let lookup_instances: Vec<usize> = all_lookups
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, lookups)| (!lookups.is_empty()).then_some(idx))
+        .collect();
+    let anchor_idx = select_anchor_instance(config.is_zk(), &lookup_instances, &log_ext_degrees);
+    let blind_terminals = anchor_idx.is_some();
+
+    // Sample zero-sum terminal masks before opening the Fiat-Shamir transcript so any
+    // configuration or OS-RNG failure fails fast without dropping an unfinished transcript.
+    let terminal_masks: Vec<SC::Challenge> = anchor_idx.map_or_else(Vec::new, |anchor| {
+        let expected_first = trace_domains[anchor].first_point();
+        assert!(
+            lookup_instances
+                .iter()
+                .all(|&idx| trace_domains[idx].first_point() == expected_first),
+            "blinded lookup terminals require all lookup trace domains to share first_point()"
+        );
+        #[cfg(test)]
+        if let Some((masks, _)) = explicit_masks {
+            assert_eq!(
+                masks.len(),
+                lookup_instances.len(),
+                "explicit mask count must match number of lookup instances"
+            );
+            return masks.to_vec();
+        }
+        #[cfg(feature = "os-rng")]
+        {
+            sample_zero_sum_masks_os::<Val<SC>, SC::Challenge>(lookup_instances.len())
+                .unwrap_or_else(|err| {
+                    panic!("OS CSPRNG unavailable for ZK lookup terminal blinding: {err}")
+                })
+        }
+        #[cfg(not(feature = "os-rng"))]
+        {
+            panic!(
+                "multi-table ZK lookup terminal blinding requires the `os-rng` feature \
+                 on `p3-batch-stark`"
+            )
+        }
+    });
+
     // Transcript: describe the run, then seed a driver from that description.
     //
     // Every number here comes from the AIRs, the common data, or the config.
@@ -319,35 +379,6 @@ where
         transcript.lookup_phase(&all_lookups, &lookup_gadget);
 
     // Generate permutation traces for instances that have lookups.
-    let lookup_instances: Vec<usize> = all_lookups
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, lookups)| (!lookups.is_empty()).then_some(idx))
-        .collect();
-    let anchor_idx = select_anchor_instance(config.is_zk(), &lookup_instances, &log_ext_degrees);
-    let blind_terminals = anchor_idx.is_some();
-
-    let terminal_masks: Vec<SC::Challenge> = anchor_idx.map_or_else(Vec::new, |anchor| {
-        let expected_first = trace_domains[anchor].first_point();
-        assert!(
-            lookup_instances
-                .iter()
-                .all(|&idx| trace_domains[idx].first_point() == expected_first),
-            "blinded lookup terminals require all lookup trace domains to share first_point()"
-        );
-        explicit_masks.map_or_else(
-            || sample_zero_sum_masks_os::<Val<SC>, SC::Challenge>(lookup_instances.len()),
-            |(masks, _)| {
-                assert_eq!(
-                    masks.len(),
-                    lookup_instances.len(),
-                    "explicit mask count must match number of lookup instances"
-                );
-                masks.to_vec()
-            },
-        )
-    });
-
     let mut generated_perms: Vec<(usize, RowMajorMatrix<SC::Challenge>)> =
         Vec::with_capacity(lookup_instances.len());
     for (lookup_pos, &i) in lookup_instances.iter().enumerate() {
@@ -992,7 +1023,7 @@ where
 /// The output is written directly into a pre-allocated buffer through
 /// disjoint mutable pointer access, avoiding an intermediate `collect`.
 #[instrument(name = "compute quotient polynomial", skip_all, level = "debug")]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn quotient_values<SC, A, Mat, LG>(
     pcs: &SC::Pcs,
     air: &A,
@@ -1252,7 +1283,7 @@ where
 
 /// Quotient evaluation for blinded multi-table ZK lookup instances (`Anchor` or `NonAnchor`).
 #[instrument(name = "compute blinded quotient polynomial", skip_all, level = "debug")]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn quotient_values_blinded<SC, A, Mat>(
     pcs: &SC::Pcs,
     air: &A,
@@ -1625,16 +1656,9 @@ mod blinded_soundness_tests {
         let traces = [&trace0, &trace1];
         let instances = StarkInstance::new_multiple(&airs, &traces, &[vec![], vec![]]);
 
-        // First run with zero masks to learn the exact unblinded imbalance Δ = T_0 + T_1
-        // under a deterministic PCS/transcript? Better: compute Δ directly by running with
-        // masks = [0, 0] on a cloned config (or inspecting the unblinded terminals), then
-        // re-run on an identically-seeded config with masks = [r, -Δ - r]!
-        //
-        // Wait: lookup challenges (alpha_lu, beta_lu) depend ONLY on main_commit and public
-        // values! So if we use a fresh config seeded identically for the main commitment,
-        // wait: HidingFriPcs consumes RNG during main_commit! Using two identically-seeded
-        // configs gives the EXACT same main_commit, hence the EXACT same (alpha_lu, beta_lu),
-        // hence the EXACT same unblinded (T_0, T_1) and Δ = T_0 + T_1!
+        // Probe the unblinded imbalance Δ = T_0 + T_1 using zero masks. Because lookup
+        // challenges depend only on `main_commit` and public values, an identically seeded
+        // config yields the same main commitment, lookup challenges, and unblinded Δ.
         let probe_cfg = make_zk_config(9001);
         let probe_proof = prove_batch_inner(
             &probe_cfg,
@@ -1694,10 +1718,8 @@ mod blinded_soundness_tests {
         );
     }
 
-    /// Also verify that even on a **balanced** witness, choosing non-zero-sum masks that
-    /// still sum to zero? (impossible — if Σ T_i == 0 and Σ m_i != 0 then Σ T'_i != 0).
-    /// Check that an honest balanced witness with mixed heights (h0 < h1) and explicit
-    /// non-trivial zero-sum masks verifies cleanly!
+    /// Verify that an honest balanced witness with mixed heights (`h0 < h1`) and explicit
+    /// non-trivial zero-sum masks verifies cleanly.
     #[test]
     fn honest_mixed_heights_with_explicit_zero_sum_masks_verifies() {
         let log_h0 = 5;
@@ -1750,5 +1772,36 @@ mod blinded_soundness_tests {
             &prover_data.common,
         )
         .expect("honest mixed-height blinded proof must verify");
+    }
+
+    #[cfg(not(feature = "os-rng"))]
+    #[test]
+    #[should_panic(expected = "os-rng")]
+    fn zk_multi_table_without_os_rng_feature_panics_clearly() {
+        let log_h = 5;
+        let h = 1usize << log_h;
+
+        let airs = [BusAir { is_sender: true }, BusAir { is_sender: false }];
+        let config = make_zk_config(1234);
+        let prover_data = ProverData::<HidingConfig>::from_airs_and_degrees(
+            &config,
+            &airs,
+            &[log_h + config.is_zk(), log_h + config.is_zk()],
+        )
+        .unwrap();
+
+        let mut t0 = Val::zero_vec(h * 2);
+        t0[0] = Val::from_u64(7);
+        t0[1] = Val::ONE;
+        let trace0 = RowMajorMatrix::new(t0, 2);
+
+        let mut t1 = Val::zero_vec(h * 2);
+        t1[0] = Val::from_u64(7);
+        t1[1] = Val::ONE;
+        let trace1 = RowMajorMatrix::new(t1, 2);
+
+        let traces = [&trace0, &trace1];
+        let instances = StarkInstance::new_multiple(&airs, &traces, &[vec![], vec![]]);
+        let _ = prove_batch(&config, &instances, &prover_data);
     }
 }

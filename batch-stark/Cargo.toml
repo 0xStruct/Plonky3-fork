@@ -36,6 +36,7 @@ resolver = "2"
 
 [features]
 parallel = ["p3-maybe-rayon/parallel"]
+os-rng = ["dep:getrandom"]
 
 [lib]
 name = "p3_batch_stark"
@@ -48,6 +49,7 @@ path = "tests/simple.rs"
 [[test]]
 name = "blinded_terminals"
 path = "tests/blinded_terminals.rs"
+required-features = ["os-rng"]
 
 [[bench]]
 name = "lookup"
@@ -62,6 +64,7 @@ harness = false
 [dependencies.getrandom]
 version = "0.4"
 default-features = false
+optional = true
 
 [dependencies.hashbrown]
 version = "0.17.1"

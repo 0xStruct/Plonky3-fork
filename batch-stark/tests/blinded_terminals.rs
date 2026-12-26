@@ -1,4 +1,4 @@
-//! Integration tests for Option A: committed zero-sum blinding of `lookup_terminals`
+//! Integration tests for committed zero-sum blinding of `lookup_terminals`
 //! in `p3-batch-stark` when `config.is_zk() == 1` and there are `>= 2` lookup tables.
 
 use std::collections::BTreeSet;
@@ -514,4 +514,251 @@ fn non_zk_multi_table_terminals_remain_deterministic_and_unblinded() {
     );
     verify_batch(&cfg, &airs, &proof1, &[vec![], vec![]], &prover_data.common)
         .expect("non-ZK proof must verify");
+}
+
+#[test]
+fn zk_large_height_gap_exercises_idft_dft_fallback_branch() {
+    // log_h_small = 5 -> ext = 64 -> lde.height() = 64 * 4 = 256.
+    // log_h_large = 10 -> ext = 2048 -> q_size = 2048 * 2 = 4096.
+    // Since lde.height() (256) < q_size (4096), evaluating the smaller table's permutation
+    // polynomial on the anchor's quotient domain exercises the iDFT/DFT fallback branch of
+    // `TwoAdicFriPcs::get_evaluations_on_domain`.
+    let log_h_small = 5;
+    let log_h_large = 10;
+    let h_small = 1usize << log_h_small;
+    let h_large = 1usize << log_h_large;
+
+    let airs = [
+        BusEndpointAir { is_sender: true },
+        BusEndpointAir { is_sender: false },
+    ];
+    let setup_cfg = make_config_zk(4040);
+    let prover_data = ProverData::<MyHidingConfig>::from_airs_and_degrees(
+        &setup_cfg,
+        &airs,
+        &[
+            log_h_small + setup_cfg.is_zk(),
+            log_h_large + setup_cfg.is_zk(),
+        ],
+    )
+    .unwrap();
+
+    let send = make_bus_trace(h_small, &[(17, 3), (42, 5), (99, 2)]);
+    let recv = make_bus_trace(h_large, &[(17, 3), (42, 5), (99, 2)]);
+    let traces = [&send, &recv];
+    let instances = StarkInstance::new_multiple(&airs, &traces, &[vec![], vec![]]);
+
+    let proof1 = prove_batch(&make_config_zk(4040), &instances, &prover_data).unwrap();
+    let proof2 = prove_batch(&make_config_zk(4040), &instances, &prover_data).unwrap();
+
+    for proof in [&proof1, &proof2] {
+        verify_batch(
+            &make_config_zk(4040),
+            &airs,
+            proof,
+            &[vec![], vec![]],
+            &prover_data.common,
+        )
+        .expect("large height-gap blinded ZK proof must verify");
+        let t0 = proof.lookup_terminals[0].unwrap().0;
+        let t1 = proof.lookup_terminals[1].unwrap().0;
+        assert_eq!(t0 + t1, Challenge::ZERO);
+    }
+
+    assert_ne!(
+        proof1.lookup_terminals[0].unwrap().0,
+        proof2.lookup_terminals[0].unwrap().0,
+        "large height-gap proofs must emit fresh blinded terminals"
+    );
+}
+
+#[test]
+fn zk_height_tie_with_taller_plain_air_at_index_zero() {
+    // [Plain(128), LookupA(64), LookupB(64)]:
+    // Instance 0 is the tallest overall, but has no lookups; anchor selection must ignore
+    // it and break the 64 == 64 lookup tie in favor of index 1 (LookupA).
+    let log_h_plain = 7; // 128 rows
+    let log_h_lookup = 6; // 64 rows
+    let h_plain = 1usize << log_h_plain;
+    let h_lookup = 1usize << log_h_lookup;
+
+    let airs = [
+        MixedAir::Plain(PlainAir),
+        MixedAir::Bus(BusEndpointAir { is_sender: true }),
+        MixedAir::Bus(BusEndpointAir { is_sender: false }),
+    ];
+    let setup_cfg = make_config_zk(6060);
+    let prover_data = ProverData::<MyHidingConfig>::from_airs_and_degrees(
+        &setup_cfg,
+        &airs,
+        &[
+            log_h_plain + setup_cfg.is_zk(),
+            log_h_lookup + setup_cfg.is_zk(),
+            log_h_lookup + setup_cfg.is_zk(),
+        ],
+    )
+    .unwrap();
+
+    let plain = make_plain_trace(h_plain);
+    let send = make_bus_trace(h_lookup, &[(13, 2), (29, 4)]);
+    let recv = make_bus_trace(h_lookup, &[(13, 2), (29, 4)]);
+    let traces = [&plain, &send, &recv];
+    let instances = StarkInstance::new_multiple(&airs, &traces, &[vec![], vec![], vec![]]);
+
+    let proof1 = prove_batch(&make_config_zk(6060), &instances, &prover_data).unwrap();
+    let proof2 = prove_batch(&make_config_zk(6060), &instances, &prover_data).unwrap();
+
+    for proof in [&proof1, &proof2] {
+        verify_batch(
+            &make_config_zk(6060),
+            &airs,
+            proof,
+            &[vec![], vec![], vec![]],
+            &prover_data.common,
+        )
+        .expect("height-tie blinded ZK proof with taller plain AIR must verify");
+
+        assert!(proof.lookup_terminals[0].is_none());
+        let t1 = proof.lookup_terminals[1].unwrap().0;
+        let t2 = proof.lookup_terminals[2].unwrap().0;
+        assert_eq!(t1 + t2, Challenge::ZERO);
+    }
+
+    assert_ne!(
+        proof1.lookup_terminals[1].unwrap().0,
+        proof2.lookup_terminals[1].unwrap().0,
+        "tied-height lookup terminals must be freshly blinded per proof"
+    );
+}
+
+const MULTI_BUS_A: &str = "multi_lookup_constrained_bus_a";
+const MULTI_BUS_B: &str = "multi_lookup_constrained_bus_b";
+
+/// Multi-lookup AIR combining four base constraints, an explicit `num_constraints() > 0`,
+/// and two global lookup interactions per instance.
+///
+/// Columns: `[val_a, mult, counter, sum_ac, prod_ac]`.
+#[derive(Clone)]
+struct MultiLookupConstrainedAir {
+    is_sender: bool,
+}
+
+impl BaseAir<Val> for MultiLookupConstrainedAir {
+    fn width(&self) -> usize {
+        5
+    }
+
+    fn num_constraints(&self) -> Option<usize> {
+        Some(4)
+    }
+}
+
+impl<AB: AirBuilder<F = Val> + InteractionBuilder> Air<AB> for MultiLookupConstrainedAir {
+    fn eval(&self, builder: &mut AB) {
+        let main = builder.main();
+        let local = main.current_slice();
+        let next = main.next_slice();
+
+        let val_a: AB::Expr = local[0].into();
+        let mult: AB::Expr = local[1].into();
+        let counter: AB::Expr = local[2].into();
+        let sum_ac: AB::Expr = local[3].into();
+        let prod_ac: AB::Expr = local[4].into();
+        let counter_next: AB::Expr = next[2].into();
+
+        // 4 base constraints (matching `num_constraints() == Some(4)`):
+        builder.assert_eq(sum_ac.clone(), val_a.clone() + counter.clone());
+        builder.assert_eq(prod_ac, val_a.clone() * counter.clone());
+        builder.when_first_row().assert_zero(counter.clone());
+        builder
+            .when_transition()
+            .assert_eq(counter_next, counter.clone() + AB::Expr::ONE);
+
+        // 2 global lookup interactions (multi-lookup permutation trace width = 3):
+        let signed_mult = if self.is_sender { mult } else { -mult };
+        builder.push_interaction(MULTI_BUS_A, vec![val_a], Count::provided(signed_mult.clone()));
+        builder.push_interaction(
+            MULTI_BUS_B,
+            vec![counter, sum_ac],
+            Count::provided(signed_mult),
+        );
+    }
+}
+
+fn make_multi_lookup_constrained_trace(
+    height: usize,
+    active_rows: &[(usize, u64, u64)],
+) -> RowMajorMatrix<Val> {
+    let mut vals = Val::zero_vec(height * 5);
+    for r in 0..height {
+        let counter = Val::from_u64(r as u64);
+        vals[r * 5 + 2] = counter;
+        // Default val_a = 0 => sum_ac = counter, prod_ac = 0.
+        vals[r * 5 + 3] = counter;
+    }
+    for &(r, val_a_u64, mult_u64) in active_rows {
+        let val_a = Val::from_u64(val_a_u64);
+        let mult = Val::from_u64(mult_u64);
+        let counter = Val::from_u64(r as u64);
+        vals[r * 5] = val_a;
+        vals[r * 5 + 1] = mult;
+        vals[r * 5 + 2] = counter;
+        vals[r * 5 + 3] = val_a + counter;
+        vals[r * 5 + 4] = val_a * counter;
+    }
+    RowMajorMatrix::new(vals, 5)
+}
+
+#[test]
+fn zk_multi_lookup_air_with_base_constraints_and_num_constraints() {
+    // Mixed heights so one MultiLookupConstrainedAir is NonAnchor (32 rows) and the other
+    // is Anchor (64 rows), verifying `decompose_alpha` alignment with base + multi-lookup
+    // extension constraints and `num_constraints() == Some(4)`.
+    let log_h0 = 5;
+    let log_h1 = 6;
+    let h0 = 1usize << log_h0;
+    let h1 = 1usize << log_h1;
+
+    let airs = [
+        MultiLookupConstrainedAir { is_sender: true },
+        MultiLookupConstrainedAir { is_sender: false },
+    ];
+    let setup_cfg = make_config_zk(7070);
+    let prover_data = ProverData::<MyHidingConfig>::from_airs_and_degrees(
+        &setup_cfg,
+        &airs,
+        &[log_h0 + setup_cfg.is_zk(), log_h1 + setup_cfg.is_zk()],
+    )
+    .unwrap();
+
+    // Matching rows so both MULTI_BUS_A and MULTI_BUS_B balance across the two tables.
+    let active = [(1, 10, 2), (4, 25, 3), (7, 40, 1)];
+    let send = make_multi_lookup_constrained_trace(h0, &active);
+    let recv = make_multi_lookup_constrained_trace(h1, &active);
+    let traces = [&send, &recv];
+    let instances = StarkInstance::new_multiple(&airs, &traces, &[vec![], vec![]]);
+
+    let proof1 = prove_batch(&make_config_zk(7070), &instances, &prover_data).unwrap();
+    let proof2 = prove_batch(&make_config_zk(7070), &instances, &prover_data).unwrap();
+
+    for proof in [&proof1, &proof2] {
+        verify_batch(
+            &make_config_zk(7070),
+            &airs,
+            proof,
+            &[vec![], vec![]],
+            &prover_data.common,
+        )
+        .expect("multi-lookup AIR with base constraints and num_constraints() > 0 must verify");
+
+        let t0 = proof.lookup_terminals[0].unwrap().0;
+        let t1 = proof.lookup_terminals[1].unwrap().0;
+        assert_eq!(t0 + t1, Challenge::ZERO);
+    }
+
+    assert_ne!(
+        proof1.lookup_terminals[0].unwrap().0,
+        proof2.lookup_terminals[0].unwrap().0,
+        "multi-lookup constrained AIR terminals must be freshly blinded per proof"
+    );
 }
