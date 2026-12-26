@@ -22,6 +22,7 @@ use p3_util::checked_log_size_sum;
 use p3_util::zip_eq::zip_eq;
 use tracing::{info_span, instrument};
 
+use crate::blind::{BlindedRole, select_anchor_instance};
 use crate::common::CommonData;
 use crate::config::{Challenge, Commitment, Domain, PcsError, StarkGenericConfig as SGC, Val};
 use crate::error::BatchVerificationError;
@@ -718,6 +719,43 @@ where
         .map(|&ext_size| pcs.natural_domain_for_degree(ext_size >> config.is_zk()))
         .collect();
 
+    // Multi-table ZK lookup-terminal blinding: when `is_zk() == 1` and at least two AIRs
+    // declare lookups, non-anchor lookup AIRs omit the row-0 accumulator zero check while
+    // the tallest lookup AIR (the anchor) enforces `Σ_{j in L} S̃_j(x_0) == 0` on row 0.
+    let lookup_instances: Vec<usize> = all_lookups
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, lookups)| (!lookups.is_empty()).then_some(idx))
+        .collect();
+    let anchor_idx = select_anchor_instance(config.is_zk(), &lookup_instances, degree_bits);
+    let anchor_other_acc_sum = if let Some(anchor) = anchor_idx {
+        let expected_first = trace_domains[anchor].first_point();
+        if lookup_instances
+            .iter()
+            .any(|&idx| trace_domains[idx].first_point() != expected_first)
+        {
+            return Err(VerificationError::OodEvaluationMismatch {
+                index: Some(anchor),
+            }
+            .into());
+        }
+        let ext_degree = Challenge::<SC>::DIMENSION;
+        let sum = lookup_instances
+            .iter()
+            .copied()
+            .filter(|&idx| idx != anchor)
+            .map(|idx| {
+                Challenge::<SC>::from_ext_basis_coefficients(
+                    &opened_values.instances[idx].permutation_local[..ext_degree],
+                )
+                .expect("permutation_local width validated above")
+            })
+            .sum::<Challenge<SC>>();
+        Some(sum)
+    } else {
+        None
+    };
+
     // Now check constraint equality per instance.
     // For each instance, recombine quotient from chunks at zeta and compare to folded constraints.
     for (i, air) in airs.iter().enumerate() {
@@ -821,8 +859,18 @@ where
             quotient,
         };
 
+        let role = if anchor_idx.is_none() || all_lookups[i].is_empty() {
+            BlindedRole::Standard
+        } else if anchor_idx == Some(i) {
+            BlindedRole::Anchor {
+                other_acc_sum: anchor_other_acc_sum.expect("anchor exists"),
+            }
+        } else {
+            BlindedRole::NonAnchor
+        };
+
         verifier_data
-            .verify_constraints_with_lookups::<A, LogUpGadget, PcsError<SC>>(air, &lookup_gadget)
+            .verify_constraints_with_lookups_blinded::<A, PcsError<SC>>(air, &lookup_gadget, role)
             .map_err(|e| match e {
                 VerificationError::OodEvaluationMismatch { .. } => {
                     VerificationError::OodEvaluationMismatch { index: Some(i) }

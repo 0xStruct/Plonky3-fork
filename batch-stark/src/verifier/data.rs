@@ -3,11 +3,13 @@ use core::fmt::Debug;
 use p3_air::{Air, RowWindow};
 use p3_commit::PolynomialSpace;
 use p3_field::{Field, PrimeCharacteristicRing};
+use p3_lookup::logup::LogUpGadget;
 use p3_lookup::{Lookup, LookupProtocol};
 use p3_matrix::dense::RowMajorMatrixView;
 use p3_matrix::stack::VerticalPair;
 use p3_uni_stark::{VerificationError, VerifierConstraintFolder};
 
+use crate::blind::{BlindedRole, eval_air_and_lookups_blinded};
 use crate::config::{Domain, StarkGenericConfig as SGC, Val};
 use crate::folder::VerifierConstraintFolderWithLookups;
 
@@ -115,6 +117,81 @@ impl<'a, SC: SGC> VerifierData<'a, SC> {
         lookup_gadget.eval_air_and_lookups(air, &mut folder, self.lookups);
 
         // Check that constraints(zeta) / Z_H(zeta) = quotient(zeta)
+        if folder.inner.accumulator * sels.inv_vanishing != self.quotient {
+            return Err(VerificationError::OodEvaluationMismatch { index: None });
+        }
+
+        Ok(())
+    }
+
+    /// Same as [`Self::verify_constraints_with_lookups`], with explicit multi-table
+    /// blinded lookup-terminal [`BlindedRole`].
+    pub(crate) fn verify_constraints_with_lookups_blinded<A, PcsErr: Debug>(
+        &self,
+        air: &A,
+        lookup_gadget: &LogUpGadget,
+        role: BlindedRole<SC::Challenge>,
+    ) -> Result<(), VerificationError<PcsErr>>
+    where
+        A: for<'b> Air<VerifierConstraintFolderWithLookups<'b, SC>>,
+    {
+        if matches!(role, BlindedRole::Standard) {
+            return self.verify_constraints_with_lookups::<A, LogUpGadget, PcsErr>(
+                air,
+                lookup_gadget,
+            );
+        }
+
+        assert!(
+            air.public_boundary_io().is_empty(),
+            "batch-stark does not support boundary-IO public values; bind them with AIR constraints"
+        );
+
+        if self
+            .trace_domain
+            .vanishing_poly_at_point(self.zeta)
+            .is_zero()
+        {
+            return Err(VerificationError::OodPointInDomain);
+        }
+
+        let sels = self.trace_domain.selectors_at_point(self.zeta);
+
+        let main = VerticalPair::new(
+            RowMajorMatrixView::new_row(self.trace_local),
+            RowMajorMatrixView::new_row(self.trace_next),
+        );
+
+        let preprocessed = VerticalPair::new(
+            RowMajorMatrixView::new_row(self.preprocessed_local),
+            RowMajorMatrixView::new_row(self.preprocessed_next),
+        );
+
+        let preprocessed_window =
+            RowWindow::from_two_rows(preprocessed.top.values, preprocessed.bottom.values);
+        let inner_folder = VerifierConstraintFolder {
+            main,
+            preprocessed,
+            preprocessed_window,
+            periodic_values: self.periodic_values,
+            public_values: self.public_values,
+            is_first_row: sels.is_first_row,
+            is_last_row: sels.is_last_row,
+            is_transition: sels.is_transition,
+            alpha: self.alpha,
+            accumulator: SC::Challenge::ZERO,
+        };
+        let mut folder = VerifierConstraintFolderWithLookups {
+            inner: inner_folder,
+            permutation: VerticalPair::new(
+                RowMajorMatrixView::new_row(self.permutation_local),
+                RowMajorMatrixView::new_row(self.permutation_next),
+            ),
+            permutation_challenges: self.permutation_challenges,
+            permutation_values: self.permutation_values,
+        };
+        eval_air_and_lookups_blinded(lookup_gadget, air, &mut folder, self.lookups, role);
+
         if folder.inner.accumulator * sels.inv_vanishing != self.quotient {
             return Err(VerificationError::OodEvaluationMismatch { index: None });
         }

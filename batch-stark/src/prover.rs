@@ -29,6 +29,10 @@ use p3_util::{DisjointMutPtr, log2_strict_usize};
 use tracing::{debug_span, info_span, instrument};
 
 use crate::ProvingError;
+use crate::blind::{
+    BlindedNonAnchorGadget, BlindedRole, ProverBlindMode, eval_air_and_lookups_blinded,
+    sample_zero_sum_masks_os, select_anchor_instance,
+};
 use crate::common::ProverData;
 use crate::config::{
     Challenge, Commitment, Domain, PcsProverError, StarkGenericConfig as SGC, Val,
@@ -133,6 +137,39 @@ where
     <SC::Pcs as p3_commit::Pcs<SC::Challenge, SC::Challenger>>::ProverData: Sync,
     <SC::Pcs as p3_commit::Pcs<SC::Challenge, SC::Challenger>>::Commitment: Sync,
 {
+    prove_batch_inner(config, instances, prover_data, None)
+}
+
+/// Internal entry point supporting explicit blinding-mask injection in tests
+/// (both deterministic reproducibility and adversarial non-zero-sum soundness tests).
+pub(crate) fn prove_batch_inner<
+    SC,
+    #[cfg(debug_assertions)] A: for<'a> Air<DebugConstraintBuilder<'a, Val<SC>, SC::Challenge>>
+        + Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+        + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
+        + Clone,
+    #[cfg(not(debug_assertions))] A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+        + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
+        + Clone,
+>(
+    config: &SC,
+    instances: &[StarkInstance<'_, SC, A>],
+    prover_data: &ProverData<SC>,
+    explicit_masks: Option<(&[SC::Challenge], bool)>,
+) -> Result<BatchProof<SC>, ProvingError<PcsProverError<SC>>>
+where
+    SC: SGC,
+    Val<SC>: PrimeField64,
+    SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
+    Domain<SC>: Send + Sync,
+    SC::Pcs: Sync,
+    PcsProverError<SC>: Send,
+    SC::Challenger: GrindingChallenger<Witness = Val<SC>>,
+    <SC::Pcs as p3_commit::Pcs<SC::Challenge, SC::Challenger>>::ProverData: Sync,
+    <SC::Pcs as p3_commit::Pcs<SC::Challenge, SC::Challenger>>::Commitment: Sync,
+{
+    #[cfg(debug_assertions)]
+    let skip_debug_checks = explicit_masks.is_some_and(|(_, skip)| skip);
     // Public inputs reach this proof only through AIR constraints.
     // A cell listed for backend binding would go completely unbound.
     assert!(
@@ -282,54 +319,125 @@ where
         transcript.lookup_phase(&all_lookups, &lookup_gadget);
 
     // Generate permutation traces for instances that have lookups.
-    let mut permutation_commit_inputs = Vec::with_capacity(n_instances);
-    instances
+    let lookup_instances: Vec<usize> = all_lookups
         .iter()
         .enumerate()
-        .zip(ext_trace_domains.iter().cloned())
-        .for_each(|((i, inst), ext_domain)| {
-            if !all_lookups[i].is_empty() {
-                // Compute the permutation argument trace and the AIR's single terminal.
-                let (generated_perm, terminal) = lookup_gadget
-                    .generate_permutation::<Val<SC>, SC::Challenge>(
-                        inst.trace,
-                        &inst.air.preprocessed_trace(),
-                        &inst.public_values,
-                        all_lookups[i],
-                        &challenges_per_instance[i],
-                    );
+        .filter_map(|(idx, lookups)| (!lookups.is_empty()).then_some(idx))
+        .collect();
+    let anchor_idx = select_anchor_instance(config.is_zk(), &lookup_instances, &log_ext_degrees);
+    let blind_terminals = anchor_idx.is_some();
 
-                // Record the AIR's terminal for transcript observation and proof emission.
-                lookup_terminals[i] = terminal;
+    let terminal_masks: Vec<SC::Challenge> = anchor_idx.map_or_else(Vec::new, |anchor| {
+        let expected_first = trace_domains[anchor].first_point();
+        assert!(
+            lookup_instances
+                .iter()
+                .all(|&idx| trace_domains[idx].first_point() == expected_first),
+            "blinded lookup terminals require all lookup trace domains to share first_point()"
+        );
+        explicit_masks.map_or_else(
+            || sample_zero_sum_masks_os::<Val<SC>, SC::Challenge>(lookup_instances.len()),
+            |(masks, _)| {
+                assert_eq!(
+                    masks.len(),
+                    lookup_instances.len(),
+                    "explicit mask count must match number of lookup instances"
+                );
+                masks.to_vec()
+            },
+        )
+    });
 
-                #[cfg(debug_assertions)]
-                {
-                    use crate::check_constraints::check_constraints;
+    let mut generated_perms: Vec<(usize, RowMajorMatrix<SC::Challenge>)> =
+        Vec::with_capacity(lookup_instances.len());
+    for (lookup_pos, &i) in lookup_instances.iter().enumerate() {
+        let inst = &instances[i];
+        // Compute the permutation argument trace and the AIR's single terminal.
+        let (mut generated_perm, mut terminal) = lookup_gadget
+            .generate_permutation::<Val<SC>, SC::Challenge>(
+                inst.trace,
+                &inst.air.preprocessed_trace(),
+                &inst.public_values,
+                all_lookups[i],
+                &challenges_per_instance[i],
+            );
 
-                    let preprocessed_trace = inst.air.preprocessed_trace();
-
-                    let perm_vals: Vec<SC::Challenge> = terminal.iter().map(|t| t.0).collect();
-                    let lookup_constraints_inputs = (all_lookups[i], &lookup_gadget);
-                    check_constraints(
-                        inst.air,
-                        inst.trace,
-                        &preprocessed_trace,
-                        &generated_perm,
-                        &challenges_per_instance[i],
-                        &perm_vals,
-                        &inst.public_values,
-                        lookup_constraints_inputs,
-                    );
-                }
-
-                // Consume the generated matrix directly; no extra clone before flattening.
-                permutation_commit_inputs.push((ext_domain, generated_perm.flatten_to_base()));
+        if blind_terminals {
+            let mask = terminal_masks[lookup_pos];
+            let perm_width = generated_perm.width();
+            for row in generated_perm.values.chunks_exact_mut(perm_width) {
+                row[0] += mask;
             }
+            terminal = terminal.map(|t| LookupTerminal(t.0 + mask));
+        }
+
+        // Record the AIR's terminal for transcript observation and proof emission.
+        lookup_terminals[i] = terminal;
+        generated_perms.push((i, generated_perm));
+    }
+
+    #[cfg(debug_assertions)]
+    if !skip_debug_checks {
+        use crate::check_constraints::{check_constraints, check_constraints_blinded};
+
+        let anchor_other_row0_sum: Option<SC::Challenge> = anchor_idx.map(|anchor| {
+            generated_perms
+                .iter()
+                .filter(|&&(idx, _)| idx != anchor)
+                .map(|(_, perm)| perm.values[0])
+                .sum()
         });
+
+        for &(i, ref generated_perm) in &generated_perms {
+            let inst = &instances[i];
+            let preprocessed_trace = inst.air.preprocessed_trace();
+            let perm_vals: Vec<SC::Challenge> = lookup_terminals[i].iter().map(|t| t.0).collect();
+
+            if !blind_terminals {
+                let lookup_constraints_inputs = (all_lookups[i], &lookup_gadget);
+                check_constraints(
+                    inst.air,
+                    inst.trace,
+                    &preprocessed_trace,
+                    generated_perm,
+                    &challenges_per_instance[i],
+                    &perm_vals,
+                    &inst.public_values,
+                    lookup_constraints_inputs,
+                );
+            } else {
+                let role = if anchor_idx == Some(i) {
+                    BlindedRole::Anchor {
+                        other_acc_sum: anchor_other_row0_sum.expect("anchor exists"),
+                    }
+                } else {
+                    BlindedRole::NonAnchor
+                };
+                check_constraints_blinded(
+                    inst.air,
+                    inst.trace,
+                    &preprocessed_trace,
+                    generated_perm,
+                    &challenges_per_instance[i],
+                    &perm_vals,
+                    &inst.public_values,
+                    all_lookups[i],
+                    &lookup_gadget,
+                    role,
+                );
+            }
+        }
+    }
+
+    // Consume generated permutation matrices directly; no extra clone before flattening.
+    let permutation_commit_inputs: Vec<_> = generated_perms
+        .into_iter()
+        .map(|(i, generated_perm)| (ext_trace_domains[i], generated_perm.flatten_to_base()))
+        .collect();
 
     // Debug-only: verify that all lookup sums balance across instances.
     #[cfg(debug_assertions)]
-    {
+    if !skip_debug_checks {
         use p3_lookup::debug_util::{LookupDebugInstance, check_lookups};
 
         let preprocessed_traces: Vec<_> = instances
@@ -469,22 +577,85 @@ where
 
             // Compute quotient(x) = constraints(x) / Z_H(x) on the quotient domain.
             let perm_vals: Vec<_> = lookup_terminals[i].iter().map(|t| t.0).collect();
-            let q_values = quotient_values(
-                pcs,
-                airs[i],
-                pub_vals[i],
-                sym_layout,
-                trace_domains[i],
-                quotient_domain,
-                &trace_on_quotient_domain,
-                permutation_on_quotient_domain.as_ref(),
-                all_lookups[i],
-                &perm_vals,
-                &lookup_gadget,
-                &challenges_per_instance[i],
-                preprocessed_on_quotient_domain.as_ref(),
-                alpha,
-            );
+            let q_values = if !blind_terminals || all_lookups[i].is_empty() {
+                quotient_values(
+                    pcs,
+                    airs[i],
+                    pub_vals[i],
+                    sym_layout,
+                    trace_domains[i],
+                    quotient_domain,
+                    &trace_on_quotient_domain,
+                    permutation_on_quotient_domain.as_ref(),
+                    all_lookups[i],
+                    &perm_vals,
+                    &lookup_gadget,
+                    &challenges_per_instance[i],
+                    preprocessed_on_quotient_domain.as_ref(),
+                    alpha,
+                )
+            } else if anchor_idx == Some(i) {
+                let perm_data = permutation_data.expect("anchor instance has permutation data");
+                let ext_degree = SC::Challenge::DIMENSION;
+                let q_size = quotient_domain.size();
+                let mut other_acc_sum = SC::Challenge::zero_vec(q_size);
+                for &other_i in &lookup_instances {
+                    if other_i == i {
+                        continue;
+                    }
+                    let other_perm = pcs.get_evaluations_on_domain(
+                        perm_data,
+                        perm_indices[other_i],
+                        quotient_domain,
+                    );
+                    debug_assert_eq!(other_perm.height(), q_size);
+                    debug_assert!(other_perm.width() >= ext_degree);
+                    for (row_idx, slot) in other_acc_sum.iter_mut().enumerate() {
+                        let row = other_perm.row_slice(row_idx).unwrap();
+                        let acc_val =
+                            SC::Challenge::from_basis_coefficients_slice(&row[..ext_degree])
+                                .expect("slice length matches extension dimension");
+                        *slot += acc_val;
+                    }
+                }
+                quotient_values_blinded(
+                    pcs,
+                    airs[i],
+                    pub_vals[i],
+                    sym_layout,
+                    trace_domains[i],
+                    quotient_domain,
+                    &trace_on_quotient_domain,
+                    permutation_on_quotient_domain.as_ref(),
+                    all_lookups[i],
+                    &perm_vals,
+                    &lookup_gadget,
+                    &challenges_per_instance[i],
+                    preprocessed_on_quotient_domain.as_ref(),
+                    alpha,
+                    ProverBlindMode::Anchor,
+                    Some(&other_acc_sum),
+                )
+            } else {
+                quotient_values_blinded(
+                    pcs,
+                    airs[i],
+                    pub_vals[i],
+                    sym_layout,
+                    trace_domains[i],
+                    quotient_domain,
+                    &trace_on_quotient_domain,
+                    permutation_on_quotient_domain.as_ref(),
+                    all_lookups[i],
+                    &perm_vals,
+                    &lookup_gadget,
+                    &challenges_per_instance[i],
+                    preprocessed_on_quotient_domain.as_ref(),
+                    alpha,
+                    ProverBlindMode::NonAnchor,
+                    None,
+                )
+            };
 
             // Flatten extension values to base field and split into degree-bounded chunks.
             let q_flat = RowMajorMatrix::new_col(q_values).flatten_to_base();
@@ -1077,4 +1248,507 @@ where
         );
 
     result
+}
+
+/// Quotient evaluation for blinded multi-table ZK lookup instances (`Anchor` or `NonAnchor`).
+#[instrument(name = "compute blinded quotient polynomial", skip_all, level = "debug")]
+#[allow(clippy::too_many_arguments)]
+fn quotient_values_blinded<SC, A, Mat>(
+    pcs: &SC::Pcs,
+    air: &A,
+    public_values: &[Val<SC>],
+    layout: AirLayout,
+    trace_domain: Domain<SC>,
+    quotient_domain: Domain<SC>,
+    trace_on_quotient_domain: &Mat,
+    opt_permutation_on_quotient_domain: Option<&Mat>,
+    lookups: &[Lookup<Val<SC>>],
+    permutation_vals: &[SC::Challenge],
+    lookup_gadget: &LogUpGadget,
+    permutation_challenges: &[SC::Challenge],
+    preprocessed_on_quotient_domain: Option<&Mat>,
+    alpha: SC::Challenge,
+    blind_mode: ProverBlindMode,
+    opt_other_acc_sum: Option<&[SC::Challenge]>,
+) -> Vec<SC::Challenge>
+where
+    SC: SGC,
+    A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+        + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>,
+    Mat: Matrix<Val<SC>> + Sync,
+    SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
+{
+    assert!(
+        air.public_boundary_io().is_empty(),
+        "batch-stark does not support boundary-IO public values; bind them with AIR constraints"
+    );
+
+    let quotient_size = quotient_domain.size();
+    let main_width = trace_on_quotient_domain.width();
+    let (perm_width, perm_height) = opt_permutation_on_quotient_domain
+        .as_ref()
+        .map_or((0, 0), |mat| (mat.width(), mat.height()));
+
+    let ext_degree = SC::Challenge::DIMENSION;
+
+    let mut sels = debug_span!("Compute Selectors")
+        .in_scope(|| trace_domain.selectors_on_coset(quotient_domain));
+
+    let qdb = log2_strict_usize(quotient_domain.size()) - log2_strict_usize(trace_domain.size());
+    let next_step = 1 << qdb;
+
+    let pack_width = PackedVal::<SC>::WIDTH;
+    let padded_sel_len = quotient_size.next_multiple_of(pack_width);
+    let pad_selectors = |v: &mut Vec<Val<SC>>| {
+        debug_assert_eq!(v.len(), quotient_size);
+        for idx in quotient_size..padded_sel_len {
+            v.push(v[idx % quotient_size]);
+        }
+    };
+    pad_selectors(&mut sels.is_first_row);
+    pad_selectors(&mut sels.is_last_row);
+    pad_selectors(&mut sels.is_transition);
+    pad_selectors(&mut sels.inv_vanishing);
+
+    let constraint_layout = match blind_mode {
+        ProverBlindMode::NonAnchor => {
+            get_constraint_layout(air, layout, lookups, &BlindedNonAnchorGadget)
+        }
+        ProverBlindMode::Anchor => get_constraint_layout(air, layout, lookups, lookup_gadget),
+    };
+    let (base_alpha_powers, ext_alpha_powers) = constraint_layout.decompose_alpha(alpha);
+
+    let periodic_cols = air.periodic_columns();
+    let periodic_table =
+        pcs.build_periodic_lde_table(&periodic_cols, trace_domain, quotient_domain);
+
+    let ncols = periodic_table.width();
+    let groups_in_period = periodic_table.packed_group_period(pack_width);
+    let periodic_packed: Vec<PackedVal<SC>> = if periodic_table.is_empty() {
+        Vec::new()
+    } else {
+        let periodic_table_ref = &periodic_table;
+        (0..groups_in_period)
+            .flat_map(move |group| {
+                let i_start = group * pack_width;
+                (0..ncols).map(move |col_idx| {
+                    PackedVal::<SC>::from_fn(|offset| {
+                        *periodic_table_ref.get(i_start + offset, col_idx)
+                    })
+                })
+            })
+            .collect()
+    };
+
+    let packed_perm_challenges: Vec<PackedChallenge<SC>> = permutation_challenges
+        .iter()
+        .map(|&p_c| PackedChallenge::<SC>::from(p_c))
+        .collect();
+    let permutation_vals_packed: Vec<PackedChallenge<SC>> = permutation_vals
+        .iter()
+        .map(|&v| PackedChallenge::<SC>::from(v))
+        .collect();
+
+    let n_base = constraint_layout.base_indices.len();
+    let n_ext = constraint_layout.ext_indices.len();
+    let constraint_count = constraint_layout.total_constraints();
+    let perm_cols = if perm_width > 0 {
+        perm_width / ext_degree
+    } else {
+        0
+    };
+
+    let mut result = SC::Challenge::zero_vec(quotient_size);
+    let result_ptr = DisjointMutPtr::new(&mut result);
+
+    (0..quotient_size)
+        .into_par_iter()
+        .step_by(pack_width)
+        .for_each_init(
+            || {
+                (
+                    Vec::with_capacity(n_base),
+                    Vec::with_capacity(n_ext),
+                    Vec::with_capacity(2 * perm_cols),
+                    Vec::with_capacity(2 * main_width),
+                    Vec::with_capacity(
+                        2 * preprocessed_on_quotient_domain.map_or(0, |p| p.width()),
+                    ),
+                )
+            },
+            |(base_buf, ext_buf, perm_buf, main_buf, prep_buf), i_start| {
+                let chunk_emit = pack_width.min(quotient_size - i_start);
+                let i_range = i_start..i_start + pack_width;
+                let is_first_row =
+                    *PackedVal::<SC>::from_slice(&sels.is_first_row[i_range.clone()]);
+                let is_last_row = *PackedVal::<SC>::from_slice(&sels.is_last_row[i_range.clone()]);
+                let is_transition =
+                    *PackedVal::<SC>::from_slice(&sels.is_transition[i_range.clone()]);
+                let inv_vanishing = *PackedVal::<SC>::from_slice(&sels.inv_vanishing[i_range]);
+
+                main_buf.clear();
+                main_buf.extend(
+                    trace_on_quotient_domain.vertically_packed_row::<PackedVal<SC>>(i_start),
+                );
+                main_buf.extend(
+                    trace_on_quotient_domain
+                        .vertically_packed_row::<PackedVal<SC>>(i_start + next_step),
+                );
+                let main = RowMajorMatrixView::new(main_buf.as_slice(), main_width);
+
+                let preprocessed_view = preprocessed_on_quotient_domain.map_or_else(
+                    || RowMajorMatrixView::new(&[], 0),
+                    |preprocessed| {
+                        prep_buf.clear();
+                        prep_buf
+                            .extend(preprocessed.vertically_packed_row::<PackedVal<SC>>(i_start));
+                        prep_buf.extend(
+                            preprocessed
+                                .vertically_packed_row::<PackedVal<SC>>(i_start + next_step),
+                        );
+                        RowMajorMatrixView::new(prep_buf.as_slice(), preprocessed.width())
+                    },
+                );
+
+                perm_buf.clear();
+                if let Some(permutation_on_quotient_domain) =
+                    opt_permutation_on_quotient_domain.as_ref()
+                {
+                    perm_buf.extend((0..perm_width).step_by(ext_degree).map(|col| {
+                        PackedChallenge::<SC>::from_basis_coefficients_fn(|i| {
+                            PackedVal::<SC>::from_fn(|offset| {
+                                permutation_on_quotient_domain
+                                    .get((i_start + offset) % perm_height, col + i)
+                                    .unwrap()
+                            })
+                        })
+                    }));
+                    perm_buf.extend((0..perm_width).step_by(ext_degree).map(|col| {
+                        PackedChallenge::<SC>::from_basis_coefficients_fn(|i| {
+                            PackedVal::<SC>::from_fn(|offset| {
+                                permutation_on_quotient_domain
+                                    .get((i_start + next_step + offset) % perm_height, col + i)
+                                    .unwrap()
+                            })
+                        })
+                    }));
+                }
+                let permutation = RowMajorMatrixView::new(perm_buf.as_slice(), perm_cols);
+
+                base_buf.clear();
+                ext_buf.clear();
+                let periodic_values: &[PackedVal<SC>] = if periodic_packed.is_empty() {
+                    &[]
+                } else {
+                    let group = (i_start / pack_width) % groups_in_period;
+                    &periodic_packed[group * ncols..group * ncols + ncols]
+                };
+                let inner_folder = ProverConstraintFolder {
+                    main,
+                    preprocessed: preprocessed_view,
+                    preprocessed_window: RowWindow::from_view(&preprocessed_view),
+                    periodic_values,
+                    public_values,
+                    is_first_row,
+                    is_last_row,
+                    is_transition,
+                    base_alpha_powers: &base_alpha_powers,
+                    ext_alpha_powers: &ext_alpha_powers,
+                    base_constraints: core::mem::take(base_buf),
+                    ext_constraints: core::mem::take(ext_buf),
+                    constraint_index: 0,
+                    constraint_count,
+                };
+
+                let mut folder = ProverConstraintFolderWithLookups {
+                    inner: inner_folder,
+                    permutation: permutation.as_view(),
+                    permutation_challenges: &packed_perm_challenges,
+                    permutation_values: &permutation_vals_packed,
+                };
+
+                let role = match (blind_mode, opt_other_acc_sum) {
+                    (ProverBlindMode::NonAnchor, _) => BlindedRole::NonAnchor,
+                    (ProverBlindMode::Anchor, Some(other_acc_sum)) => {
+                        let packed_other =
+                            PackedChallenge::<SC>::from_basis_coefficients_fn(|basis_idx| {
+                                PackedVal::<SC>::from_fn(|offset| {
+                                    other_acc_sum[(i_start + offset) % quotient_size]
+                                        .as_basis_coefficients_slice()[basis_idx]
+                                })
+                            });
+                        BlindedRole::Anchor {
+                            other_acc_sum: packed_other,
+                        }
+                    }
+                    (ProverBlindMode::Anchor, None) => {
+                        unreachable!("anchor mode requires other_acc_sum")
+                    }
+                };
+                eval_air_and_lookups_blinded(lookup_gadget, air, &mut folder, lookups, role);
+
+                let quotient = folder.inner.finalize_constraints() * inv_vanishing;
+
+                *base_buf = folder.inner.base_constraints;
+                *ext_buf = folder.inner.ext_constraints;
+
+                // SAFETY: Each i_start is unique and targets a disjoint slice.
+                let out = unsafe { result_ptr.slice_mut(i_start, chunk_emit) };
+                for (idx_in_packing, slot) in out.iter_mut().enumerate() {
+                    *slot = quotient.extract(idx_in_packing);
+                }
+            },
+        );
+
+    result
+}
+
+#[cfg(test)]
+mod blinded_soundness_tests {
+    use alloc::vec;
+
+    use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
+    use p3_baby_bear::{BabyBear, Poseidon2BabyBear};
+    use p3_challenger::DuplexChallenger;
+    use p3_commit::ExtensionMmcs;
+    use p3_dft::Radix2DitParallel;
+    use p3_field::{Field, PrimeCharacteristicRing};
+    use p3_field::extension::BinomialExtensionField;
+    use p3_fri::{FriParameters, HidingFriPcs};
+    use p3_lookup::{Count, InteractionBuilder, LookupProtocol};
+    use p3_merkle_tree::MerkleTreeHidingMmcs;
+    use p3_symmetric::{PaddingFreeSponge, TruncatedPermutation};
+    use p3_uni_stark::{StarkConfig, VerificationError};
+    use rand::SeedableRng;
+    use rand::rngs::{SmallRng, StdRng};
+
+    use super::*;
+    use crate::error::BatchVerificationError;
+    use crate::verify_batch;
+
+    type Val = BabyBear;
+    type Challenge = BinomialExtensionField<Val, 4>;
+    type Perm = Poseidon2BabyBear<16>;
+    type MyHash = PaddingFreeSponge<Perm, 16, 8, 8>;
+    type MyCompress = TruncatedPermutation<Perm, 2, 8, 16>;
+    type HidingValMmcs = MerkleTreeHidingMmcs<
+        <Val as p3_field::Field>::Packing,
+        <Val as p3_field::Field>::Packing,
+        MyHash,
+        MyCompress,
+        StdRng,
+        2,
+        8,
+        4,
+    >;
+    type HidingChallengeMmcs = ExtensionMmcs<Val, Challenge, HidingValMmcs>;
+    type Challenger = DuplexChallenger<Val, Perm, 16, 8>;
+    type Dft = Radix2DitParallel<Val>;
+    type HidingPcs = HidingFriPcs<Val, Dft, HidingValMmcs, HidingChallengeMmcs, StdRng>;
+    type HidingConfig = StarkConfig<HidingPcs, Challenge, Challenger>;
+
+    fn make_zk_config(seed: u64) -> HidingConfig {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let perm = Perm::new_from_rng_128(&mut rng);
+        let hash = MyHash::new(perm.clone());
+        let compress = MyCompress::new(perm.clone());
+        let val_mmcs = HidingValMmcs::new(hash, compress, 2, StdRng::seed_from_u64(seed ^ 1));
+        let challenge_mmcs = HidingChallengeMmcs::new(val_mmcs.clone());
+        let dft = Dft::default();
+        let fri_params = FriParameters::new_testing(challenge_mmcs, 2);
+        let pcs = HidingPcs::new(dft, val_mmcs, fri_params, 4, StdRng::seed_from_u64(seed ^ 2));
+        let challenger = Challenger::new(perm);
+        StarkConfig::new(pcs, challenger)
+    }
+
+    /// Minimal bus-endpoint AIR: sends or receives `row[0]` with multiplicity `row[1]`.
+    #[derive(Clone)]
+    struct BusAir {
+        is_sender: bool,
+    }
+
+    impl BaseAir<Val> for BusAir {
+        fn width(&self) -> usize {
+            2
+        }
+    }
+
+    impl<AB: AirBuilder<F = Val> + InteractionBuilder> Air<AB> for BusAir {
+        fn eval(&self, builder: &mut AB) {
+            let main = builder.main();
+            let row = main.current_slice();
+            let val: AB::Expr = row[0].into();
+            let mult: AB::Expr = row[1].into();
+            if self.is_sender {
+                builder.push_interaction("soundness_bus", vec![val], Count::provided(mult));
+            } else {
+                builder.push_interaction("soundness_bus", vec![val], Count::provided(-mult));
+            }
+        }
+    }
+
+    /// Directly simulates the naive-blinding forgery attack:
+    ///
+    /// An adversarial prover holds an **unbalanced** 2-table witness (`T_0 + T_1 = Δ ≠ 0`)
+    /// and attempts to forge a valid proof by choosing non-zero-sum masks `(m_0, m_1)` with
+    /// `m_0 + m_1 = -Δ` so that `T'_0 + T'_1 == 0` (passing `verify_terminal_sum`).
+    ///
+    /// Even with mixed trace heights (`N_0 < N_1`, making instance 1 the anchor), the
+    /// committed zero-sum check on the anchor instance MUST reject the forged proof.
+    #[test]
+    fn cheating_prover_compensating_unbalanced_sum_with_non_zero_sum_masks_is_rejected() {
+        let log_h0 = 5; // 32 rows
+        let log_h1 = 6; // 64 rows (taller -> canonical anchor = instance 1)
+        let h0 = 1usize << log_h0;
+        let h1 = 1usize << log_h1;
+
+        let airs = [BusAir { is_sender: true }, BusAir { is_sender: false }];
+        let config = make_zk_config(9001);
+        let prover_data = ProverData::<HidingConfig>::from_airs_and_degrees(
+            &config,
+            &airs,
+            &[log_h0 + config.is_zk(), log_h1 + config.is_zk()],
+        )
+        .unwrap();
+
+        // Unbalanced traces: sender emits value 7 with mult 1; receiver receives value 9 with mult 1.
+        let mut t0 = Val::zero_vec(h0 * 2);
+        t0[0] = Val::from_u64(7);
+        t0[1] = Val::ONE;
+        let trace0 = RowMajorMatrix::new(t0, 2);
+
+        let mut t1 = Val::zero_vec(h1 * 2);
+        t1[0] = Val::from_u64(9);
+        t1[1] = Val::ONE;
+        let trace1 = RowMajorMatrix::new(t1, 2);
+
+        let traces = [&trace0, &trace1];
+        let instances = StarkInstance::new_multiple(&airs, &traces, &[vec![], vec![]]);
+
+        // First run with zero masks to learn the exact unblinded imbalance Δ = T_0 + T_1
+        // under a deterministic PCS/transcript? Better: compute Δ directly by running with
+        // masks = [0, 0] on a cloned config (or inspecting the unblinded terminals), then
+        // re-run on an identically-seeded config with masks = [r, -Δ - r]!
+        //
+        // Wait: lookup challenges (alpha_lu, beta_lu) depend ONLY on main_commit and public
+        // values! So if we use a fresh config seeded identically for the main commitment,
+        // wait: HidingFriPcs consumes RNG during main_commit! Using two identically-seeded
+        // configs gives the EXACT same main_commit, hence the EXACT same (alpha_lu, beta_lu),
+        // hence the EXACT same unblinded (T_0, T_1) and Δ = T_0 + T_1!
+        let probe_cfg = make_zk_config(9001);
+        let probe_proof = prove_batch_inner(
+            &probe_cfg,
+            &instances,
+            &prover_data,
+            Some((&[Challenge::ZERO, Challenge::ZERO], true)),
+        )
+        .unwrap();
+        let delta = probe_proof.lookup_terminals[0].unwrap().0
+            + probe_proof.lookup_terminals[1].unwrap().0;
+        assert!(!delta.is_zero(), "unbalanced traces must have Δ != 0");
+
+        // Adversarial masks satisfying m_0 + m_1 = -Δ so T'_0 + T'_1 == 0!
+        let r = Challenge::from_u64(0x1234_5678);
+        let forged_masks = [r, -delta - r];
+        assert_eq!(forged_masks[0] + forged_masks[1], -delta);
+
+        let attack_cfg = make_zk_config(9001);
+        let forged_proof = prove_batch_inner(
+            &attack_cfg,
+            &instances,
+            &prover_data,
+            Some((&forged_masks, true)),
+        )
+        .unwrap();
+
+        // Confirm the forged proof really fools the naive terminal-sum check:
+        assert_eq!(
+            forged_proof.lookup_terminals[0].unwrap().0
+                + forged_proof.lookup_terminals[1].unwrap().0,
+            Challenge::ZERO,
+            "forged terminals must sum to zero to test anchor soundness"
+        );
+        LogUpGadget::new()
+            .verify_terminal_sum(&forged_proof.lookup_terminals)
+            .expect("naive terminal sum check alone would accept forged terminals");
+
+        // Full verifier MUST reject the forgery at the anchor instance (index 1)!
+        let verify_cfg = make_zk_config(9001);
+        let err = verify_batch(
+            &verify_cfg,
+            &airs,
+            &forged_proof,
+            &[vec![], vec![]],
+            &prover_data.common,
+        )
+        .expect_err("forged non-zero-sum masks MUST be rejected by verify_batch");
+
+        assert!(
+            matches!(
+                err,
+                BatchVerificationError::Verification(VerificationError::OodEvaluationMismatch {
+                    index: Some(1)
+                })
+            ),
+            "expected OodEvaluationMismatch on anchor instance 1, got {err:?}"
+        );
+    }
+
+    /// Also verify that even on a **balanced** witness, choosing non-zero-sum masks that
+    /// still sum to zero? (impossible — if Σ T_i == 0 and Σ m_i != 0 then Σ T'_i != 0).
+    /// Check that an honest balanced witness with mixed heights (h0 < h1) and explicit
+    /// non-trivial zero-sum masks verifies cleanly!
+    #[test]
+    fn honest_mixed_heights_with_explicit_zero_sum_masks_verifies() {
+        let log_h0 = 5;
+        let log_h1 = 6;
+        let h0 = 1usize << log_h0;
+        let h1 = 1usize << log_h1;
+
+        let airs = [BusAir { is_sender: true }, BusAir { is_sender: false }];
+        let config = make_zk_config(4242);
+        let prover_data = ProverData::<HidingConfig>::from_airs_and_degrees(
+            &config,
+            &airs,
+            &[log_h0 + config.is_zk(), log_h1 + config.is_zk()],
+        )
+        .unwrap();
+
+        // Balanced traces: both have value 7 with mult 1.
+        let mut t0 = Val::zero_vec(h0 * 2);
+        t0[0] = Val::from_u64(7);
+        t0[1] = Val::ONE;
+        let trace0 = RowMajorMatrix::new(t0, 2);
+
+        let mut t1 = Val::zero_vec(h1 * 2);
+        t1[0] = Val::from_u64(7);
+        t1[1] = Val::ONE;
+        let trace1 = RowMajorMatrix::new(t1, 2);
+
+        let traces = [&trace0, &trace1];
+        let instances = StarkInstance::new_multiple(&airs, &traces, &[vec![], vec![]]);
+        let m = Challenge::from_basis_coefficients_slice(&[
+            Val::from_u64(11),
+            Val::from_u64(22),
+            Val::from_u64(33),
+            Val::from_u64(44),
+        ])
+        .unwrap();
+        let proof = prove_batch_inner(
+            &config,
+            &instances,
+            &prover_data,
+            Some((&[m, -m], false)),
+        )
+        .unwrap();
+
+        verify_batch(
+            &config,
+            &airs,
+            &proof,
+            &[vec![], vec![]],
+            &prover_data.common,
+        )
+        .expect("honest mixed-height blinded proof must verify");
+    }
 }

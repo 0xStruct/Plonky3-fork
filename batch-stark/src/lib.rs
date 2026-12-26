@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub(crate) mod blind;
 #[cfg(debug_assertions)]
 mod check_constraints;
 pub mod common;
